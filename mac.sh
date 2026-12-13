@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 # The front door. Typed from memory on a bare Mac:
 #
-#   curl -fsSL https://raw.githubusercontent.com/oldmanlo/bootstrap/main/mac.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/oldmanlo/bootstrap/main/mac.sh | MACHINE=<name> bash
+#
+# MACHINE names this Mac. The harness picks a machine's profile by hostname
+# (vms/<name>.sh, Brewfile.<name>), and a freshly installed Mac is called
+# something like "Rons-Mac-mini", so without it the host profile is silently
+# skipped and only the base Brewfile applies. Omit it to keep the current name.
 #
 # A fresh Mac has no SSH key and oldmanlo/.claude is private, so nothing in the
 # real harness is reachable yet. This script exists only to walk the chain of
 # trust far enough to clone it:
 #
 #   xcode-select --install -> Homebrew -> 1Password + CLI -> (sign in, enable the
-#   SSH agent) -> point ssh at that agent -> git clone -> claude-setup init
+#   SSH agent) -> point ssh at that agent -> git clone -> name the Mac
+#   -> init (env: Brewfile, shell, dotfiles; then claude-setup init)
 #
 # It holds NO secrets and must stay that way: it lives in a PUBLIC repo. The root
 # of trust is 1Password, which holds the age key that decrypts
@@ -20,6 +26,7 @@ set -euo pipefail
 
 REPO_SSH="${REPO_SSH:-git@github.com:oldmanlo/.claude}"
 CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
+MACHINE="${MACHINE:-}"
 OP_AGENT_SOCK="$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -28,7 +35,7 @@ die()  { printf '\n\033[31merror: %s\033[0m\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = "Darwin" ] || die "this bootstrap is for macOS"
 
-say "1/5  Xcode command line tools"
+say "1/6  Xcode command line tools"
 if xcode-select -p >/dev/null 2>&1; then
   info "already installed"
 else
@@ -37,7 +44,7 @@ else
   die "waiting on the Xcode CLI tools install"
 fi
 
-say "2/5  Homebrew"
+say "2/6  Homebrew"
 if command -v brew >/dev/null 2>&1; then
   info "already installed"
 else
@@ -58,7 +65,7 @@ for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do
 done
 command -v brew >/dev/null 2>&1 || die "brew is still not on PATH"
 
-say "3/5  1Password and its CLI"
+say "3/6  1Password and its CLI"
 for c in 1password 1password-cli; do
   if brew list --cask "$c" >/dev/null 2>&1; then
     info "$c already installed"
@@ -67,7 +74,7 @@ for c in 1password 1password-cli; do
   fi
 done
 
-say "4/5  1Password SSH agent"
+say "4/6  1Password SSH agent"
 # Two interactive moments are unavoidable by nature; this is the first. The agent
 # cannot be enabled non-interactively, and the account cannot be unlocked without
 # a human.
@@ -90,12 +97,42 @@ fi
 export SSH_AUTH_SOCK="$OP_AGENT_SOCK"
 info "SSH_AUTH_SOCK -> 1Password agent"
 
-say "5/5  Clone the harness and hand off"
+say "5/6  Clone the harness"
 if [ -d "$CLAUDE_DIR/.git" ]; then
   info "$CLAUDE_DIR already cloned"
 else
   git clone "$REPO_SSH" "$CLAUDE_DIR"
 fi
 
-info "handing off to claude-setup"
-exec "$CLAUDE_DIR/scripts/claude-setup" init --yes
+say "6/6  Name this Mac and hand off"
+if [ -n "$MACHINE" ]; then
+  case "$MACHINE" in
+    *[!a-zA-Z0-9-]*) die "MACHINE must be letters, digits and dashes: $MACHINE" ;;
+  esac
+  if [ ! -f "$CLAUDE_DIR/vms/$MACHINE.sh" ]; then
+    info "no profile vms/$MACHINE.sh — this Mac gets the base setup only"
+    info "profiles that exist: $(cd "$CLAUDE_DIR/vms" && ls ./*.sh | sed 's|^\./||; s|\.sh$||' | tr '\n' ' ')"
+  fi
+  for k in ComputerName HostName LocalHostName; do
+    if [ "$(scutil --get "$k" 2>/dev/null || true)" = "$MACHINE" ]; then
+      info "$k already $MACHINE"
+    else
+      sudo scutil --set "$k" "$MACHINE" && info "$k -> $MACHINE"
+    fi
+  done
+  export HOSTNAME_SHORT="$MACHINE"
+else
+  _h="$(hostname -s)"
+  if [ -f "$CLAUDE_DIR/vms/$_h.sh" ]; then
+    info "hostname $_h has a profile"
+  else
+    info "hostname $_h has no vms/$_h.sh profile — base setup only."
+    info "To get a machine's setup instead, re-run with MACHINE=<name>."
+  fi
+fi
+
+# init runs both halves: `init env` (Brewfile.<host>, shell, dotfiles, docker)
+# and then `claude-setup init`. Handing off to claude-setup alone skipped the
+# env half entirely, so a fresh Mac never got its Brewfile (claude-9k42z).
+info "handing off to init (env, then claude-setup)"
+exec "$CLAUDE_DIR/init" --yes
