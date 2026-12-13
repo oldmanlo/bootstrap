@@ -13,7 +13,7 @@
 # trust far enough to clone it:
 #
 #   xcode-select --install -> Homebrew -> 1Password + CLI -> (sign in, enable the
-#   SSH agent) -> point ssh at that agent -> git clone -> name the Mac
+#   SSH agent; it waits) -> point ssh at that agent -> GitHub accepts it -> git clone -> name the Mac
 #   -> init (env: Brewfile, shell, dotfiles; then claude-setup init)
 #
 # It holds NO secrets and must stay that way: it lives in a PUBLIC repo. The root
@@ -33,7 +33,41 @@ say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
 die()  { printf '\n\033[31merror: %s\033[0m\n' "$*" >&2; exit 1; }
 
+# How long to wait for a step a human finishes on screen (signing in to 1Password,
+# approving its SSH prompt) before giving up. Run over SSH, nobody may be at the
+# Mac, so every wait has a deadline (claude-smhhb).
+WAIT_SECS="${BOOTSTRAP_WAIT_SECS:-900}"
+# Run a command with a deadline: TERM it after <secs>, then KILL it 3s later in
+# case it ignores TERM. Not `timeout`, which older macOS lacks.
+deadline() {
+  local secs="$1" pid watcher rc=0; shift
+  "$@" & pid=$!
+  ( sleep "$secs"; kill -TERM "$pid" 2>/dev/null; sleep 3; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 & watcher=$!
+  wait "$pid" || rc=$?
+  kill "$watcher" 2>/dev/null || true
+  return "$rc"
+}
+# wait_until <description> <command...>: poll every 5s until it succeeds or WAIT_SECS pass.
+wait_until() {
+  local what="$1"; shift
+  local end=$(( $(date +%s) + WAIT_SECS ))
+  "$@" && return 0
+  info "waiting up to ${WAIT_SECS}s for: $what"
+  while [ "$(date +%s)" -lt "$end" ]; do
+    sleep 5
+    "$@" && return 0
+  done
+  return 1
+}
+
 [ "$(uname -s)" = "Darwin" ] || die "this bootstrap is for macOS"
+
+# Keep the Mac awake for as long as this script (and init, which it execs into,
+# keeping the pid) runs. A laptop with its lid closed sleeps after its idle timer,
+# and a sleeping Mac freezes every process and timer: measured on dimsum
+# 2026-12-12, a `sleep 20` inside a deadline was still sleeping 3 minutes later
+# once the SSH session that started the run went quiet.
+caffeinate -dimsu -w $$ >/dev/null 2>&1 &
 
 say "1/6  Xcode command line tools"
 if xcode-select -p >/dev/null 2>&1; then
@@ -45,6 +79,12 @@ else
 fi
 
 say "2/6  Homebrew"
+# Apple silicon and Intel put brew in different places, and a shell that sourced no
+# profile (a non-interactive ssh session, a curl | bash) does not have it on PATH
+# even when it is installed — so look there before deciding to install it.
+for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+  [ -x "$p" ] && eval "$("$p" shellenv)" && break
+done
 if command -v brew >/dev/null 2>&1; then
   info "already installed"
 else
@@ -58,8 +98,7 @@ else
   NONINTERACTIVE=1 /bin/bash -c \
     "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 fi
-# Apple silicon and Intel put brew in different places, and this shell has not
-# sourced any profile yet.
+# Again after a fresh install, which put brew where this shell cannot see it yet.
 for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do
   [ -x "$p" ] && eval "$("$p" shellenv)" && break
 done
@@ -75,32 +114,66 @@ for c in 1password 1password-cli; do
 done
 
 say "4/6  1Password SSH agent"
-# Two interactive moments are unavoidable by nature; this is the first. The agent
-# cannot be enabled non-interactively, and the account cannot be unlocked without
-# a human.
+# Two interactive moments are unavoidable by nature: signing in to 1Password and
+# turning on its SSH agent. Neither can be done without a human, so the script
+# opens 1Password, says what to click, and waits (claude-smhhb: Ron chose
+# "1Password agent + wait"; no private key is ever written to disk).
 if [ -S "$OP_AGENT_SOCK" ]; then
   info "agent socket is live"
 else
+  open -a 1Password 2>/dev/null || true
   cat <<'MANUAL'
-   Do this now, then re-run this script:
-     1. Open 1Password and sign in.
+   In the 1Password window that just opened:
+     1. Sign in.
      2. Settings -> Developer -> "Use the SSH agent".
      3. Make sure the key that can read the private repo is in your vault.
 MANUAL
-  die "1Password SSH agent is not running yet"
+  wait_until "the 1Password SSH agent" test -S "$OP_AGENT_SOCK" \
+    || die "1Password SSH agent is not running yet — finish the steps above and re-run"
+  info "agent socket is live"
 fi
 
 # Enabling the agent creates its socket; it does NOT point ssh at it. On a bare
-# Mac there is no ~/.ssh/config yet either — the harness's dotfiles are exactly
-# what we have not cloned. Without this, git uses the default (empty) macOS agent
-# and the clone dies with "Permission denied (publickey)".
+# Mac there is no ~/.ssh/config yet either. Without this, git uses the default
+# (empty) macOS agent and the clone dies with "Permission denied (publickey)".
 export SSH_AUTH_SOCK="$OP_AGENT_SOCK"
 info "SSH_AUTH_SOCK -> 1Password agent"
+SSH_DIR="$HOME/.ssh"
+mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
+# Make it permanent with 1Password's documented ssh config line. It is added only
+# when no IdentityAgent is configured, at the top so it wins, and an existing
+# config is otherwise kept as it is.
+if ! grep -qi '^[[:space:]]*IdentityAgent' "$SSH_DIR/config" 2>/dev/null; then
+  tmp="$SSH_DIR/config.bootstrap.$$"
+  {
+    printf 'Host *\n  IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"\n\n'
+    [ -f "$SSH_DIR/config" ] && cat "$SSH_DIR/config"
+  } > "$tmp"
+  mv "$tmp" "$SSH_DIR/config" && chmod 600 "$SSH_DIR/config"
+  info "~/.ssh/config -> IdentityAgent is the 1Password agent"
+fi
+# GitHub's published ed25519 host key (api.github.com/meta, "ssh_keys"). Pinned so
+# the first clone neither prompts nor trusts whatever answers on first use.
+GITHUB_HOSTKEY='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+grep -qxF "$GITHUB_HOSTKEY" "$SSH_DIR/known_hosts" 2>/dev/null \
+  || { printf '%s\n' "$GITHUB_HOSTKEY" >> "$SSH_DIR/known_hosts"; info "pinned github.com host key"; }
+
+# The agent asks for approval the first time each app uses a key. Over SSH that
+# prompt appears on this Mac's screen and git just hangs, so test GitHub with a
+# deadline and wait for the approval.
+github_ok() { deadline 20 ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 | grep -q "successfully authenticated"; }
+if ! github_ok; then
+  info "GitHub did not accept the 1Password key yet. On this Mac, approve the 1Password"
+  info "SSH prompt (allow it for all applications), or check the key is in the vault."
+  wait_until "GitHub to accept the 1Password key" github_ok \
+    || die "GitHub still refuses the key from the 1Password agent"
+fi
+info "GitHub accepts the 1Password key"
 
 say "5/6  Clone the harness"
 if [ -d "$CLAUDE_DIR/.git" ]; then
   info "$CLAUDE_DIR already cloned — fast-forwarding"
-  git -C "$CLAUDE_DIR" pull -q --ff-only || info "could not fast-forward; using the checkout as it is"
+  deadline 600 git -C "$CLAUDE_DIR" pull -q --ff-only || info "could not fast-forward; using the checkout as it is"
 elif [ -e "$CLAUDE_DIR" ]; then
   # Installing or launching Claude Code creates ~/.claude before the harness is
   # cloned, and `git clone` refuses a non-empty destination — so the script died
@@ -113,12 +186,12 @@ elif [ -e "$CLAUDE_DIR" ]; then
   git -C "$CLAUDE_DIR" init -q
   git -C "$CLAUDE_DIR" remote add origin "$REPO_SSH" 2>/dev/null \
     || git -C "$CLAUDE_DIR" remote set-url origin "$REPO_SSH"
-  git -C "$CLAUDE_DIR" fetch -q origin
+  deadline 600 git -C "$CLAUDE_DIR" fetch -q origin || die "git fetch did not finish"
   git -C "$CLAUDE_DIR" checkout -q -f -B main origin/main
   git -C "$CLAUDE_DIR" branch -q --set-upstream-to=origin/main main
   info "checked out origin/main into the existing $CLAUDE_DIR"
 else
-  git clone "$REPO_SSH" "$CLAUDE_DIR"
+  deadline 600 git clone "$REPO_SSH" "$CLAUDE_DIR" || die "git clone did not finish"
 fi
 
 say "6/6  Name this Mac and hand off"
