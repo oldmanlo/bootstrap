@@ -165,7 +165,15 @@ grep -qxF "$GITHUB_HOSTKEY" "$SSH_DIR/known_hosts" 2>/dev/null \
 # prompt before anyone can reach it, and the next attempt raises a fresh one. That
 # is how a 20s attempt failed a whole 900s wait while its prompts were being approved.
 GITHUB_HOLD_SECS="${BOOTSTRAP_GITHUB_HOLD_SECS:-180}"
-github_ok() { deadline "$GITHUB_HOLD_SECS" ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 | grep -q "successfully authenticated"; }
+# `ssh -T git@github.com` exits 1 even when GitHub accepts the key (it offers no shell),
+# so under this script's `pipefail` a `ssh ... | grep -q` pipeline is ALWAYS false. Read
+# the greeting instead of the exit status. That pipeline failed every dimsum run on
+# 2026-12-13 while GitHub was answering "successfully authenticated" (claude-smhhb).
+github_ok() {
+  local out
+  out="$(deadline "$GITHUB_HOLD_SECS" ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 || true)"
+  case "$out" in *"successfully authenticated"*) return 0 ;; *) return 1 ;; esac
+}
 info "testing GitHub through the 1Password agent. If a 1Password prompt appears on"
 info "this Mac, approve it (allow it for all applications); each one stays up ${GITHUB_HOLD_SECS}s."
 wait_until "GitHub to accept the 1Password key" github_ok \
