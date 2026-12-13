@@ -158,16 +158,18 @@ GITHUB_HOSTKEY='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6U
 grep -qxF "$GITHUB_HOSTKEY" "$SSH_DIR/known_hosts" 2>/dev/null \
   || { printf '%s\n' "$GITHUB_HOSTKEY" >> "$SSH_DIR/known_hosts"; info "pinned github.com host key"; }
 
-# The agent asks for approval the first time each app uses a key. Over SSH that
-# prompt appears on this Mac's screen and git just hangs, so test GitHub with a
-# deadline and wait for the approval.
-github_ok() { deadline 20 ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 | grep -q "successfully authenticated"; }
-if ! github_ok; then
-  info "GitHub did not accept the 1Password key yet. On this Mac, approve the 1Password"
-  info "SSH prompt (allow it for all applications), or check the key is in the vault."
-  wait_until "GitHub to accept the 1Password key" github_ok \
-    || die "GitHub still refuses the key from the 1Password agent"
-fi
+# The agent asks for approval before it signs. Over SSH that prompt appears on this
+# Mac's screen and ssh just waits, and an approval given in one SSH login did not
+# carry to the next (measured on a fresh Mac, 2026-12-13). Each attempt therefore
+# holds its one prompt open for GITHUB_HOLD_SECS: killing it sooner withdraws the
+# prompt before anyone can reach it, and the next attempt raises a fresh one. That
+# is how a 20s attempt failed a whole 900s wait while its prompts were being approved.
+GITHUB_HOLD_SECS="${BOOTSTRAP_GITHUB_HOLD_SECS:-180}"
+github_ok() { deadline "$GITHUB_HOLD_SECS" ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 | grep -q "successfully authenticated"; }
+info "testing GitHub through the 1Password agent. If a 1Password prompt appears on"
+info "this Mac, approve it (allow it for all applications); each one stays up ${GITHUB_HOLD_SECS}s."
+wait_until "GitHub to accept the 1Password key" github_ok \
+  || die "GitHub still refuses the key from the 1Password agent"
 info "GitHub accepts the 1Password key"
 
 say "5/6  Clone the harness"
