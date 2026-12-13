@@ -103,6 +103,14 @@ for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do
   [ -x "$p" ] && eval "$("$p" shellenv)" && break
 done
 command -v brew >/dev/null 2>&1 || die "brew is still not on PATH"
+# Once Xcode.app is installed it is the active developer directory, and until its
+# license is accepted brew refuses every command ("You have not agreed to the Xcode
+# license"). A re-run on a Mac whose first run installed Xcode stopped right here,
+# at step 3 (claude-smhhb, 2026-12-13). A fresh Mac has no Xcode yet, so this is a no-op.
+if [ -d /Applications/Xcode.app ] && ! xcodebuild -license check >/dev/null 2>&1; then
+  info "accepting the Xcode license (brew will not run until it is)"
+  sudo xcodebuild -license accept || die "could not accept the Xcode license: run  sudo xcodebuild -license accept"
+fi
 
 say "3/6  1Password and its CLI"
 for c in 1password 1password-cli; do
