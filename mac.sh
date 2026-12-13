@@ -99,7 +99,24 @@ info "SSH_AUTH_SOCK -> 1Password agent"
 
 say "5/6  Clone the harness"
 if [ -d "$CLAUDE_DIR/.git" ]; then
-  info "$CLAUDE_DIR already cloned"
+  info "$CLAUDE_DIR already cloned — fast-forwarding"
+  git -C "$CLAUDE_DIR" pull -q --ff-only || info "could not fast-forward; using the checkout as it is"
+elif [ -e "$CLAUDE_DIR" ]; then
+  # Installing or launching Claude Code creates ~/.claude before the harness is
+  # cloned, and `git clone` refuses a non-empty destination — so the script died
+  # here and init never ran (claude-5dbn0). Back the folder up, then turn it into
+  # the checkout in place: tracked paths take the repo's version, and untracked
+  # local state (sessions, credentials, caches) stays where it is.
+  backup="$CLAUDE_DIR.pre-bootstrap.$(date +%Y%m%d-%H%M%S)"
+  info "$CLAUDE_DIR exists but is not a clone — backing it up to $backup"
+  cp -a "$CLAUDE_DIR" "$backup"
+  git -C "$CLAUDE_DIR" init -q
+  git -C "$CLAUDE_DIR" remote add origin "$REPO_SSH" 2>/dev/null \
+    || git -C "$CLAUDE_DIR" remote set-url origin "$REPO_SSH"
+  git -C "$CLAUDE_DIR" fetch -q origin
+  git -C "$CLAUDE_DIR" checkout -q -f -B main origin/main
+  git -C "$CLAUDE_DIR" branch -q --set-upstream-to=origin/main main
+  info "checked out origin/main into the existing $CLAUDE_DIR"
 else
   git clone "$REPO_SSH" "$CLAUDE_DIR"
 fi
