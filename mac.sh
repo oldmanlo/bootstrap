@@ -87,13 +87,71 @@ wait_until() {
 # once the SSH session that started the run went quiet.
 caffeinate -dimsu -w $$ >/dev/null 2>&1 &
 
+say "Screen Sharing for the approvals on this Mac's screen"
+# Steps below can stop on a prompt only this Mac's screen shows (1Password, macOS
+# permission dialogs). Making Screen Sharing work FIRST lets that prompt be answered
+# from another Mac (Ron, 2026-12-13, claude-fwg14). Two parts:
+#   - the Screen Sharing service is on;
+#   - when Remote Management is on, it alone decides who may connect, and a fresh
+#     install grants nobody: every login is refused as a bad password
+#     ("Authentication: FAILED ... Type: RSA-SRP" in screensharingd's log) even when
+#     the same password works over SSH. Measured on dimsum after a wipe, 2026-12-13.
+# Best effort: a failure here is reported and setup goes on.
+me="$(id -un)"
+if nc -z -G2 127.0.0.1 5900 >/dev/null 2>&1; then
+  info "Screen Sharing is on"
+else
+  if sudo launchctl enable system/com.apple.screensharing \
+     && sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null; then
+    info "turned Screen Sharing on"
+  else
+    info "could not turn Screen Sharing on: System Settings -> General -> Sharing -> Screen Sharing"
+  fi
+fi
+RM_FLAG="/Library/Application Support/Apple/Remote Desktop/RemoteManagement.launchd"
+KICKSTART=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
+if [ "$(cat "$RM_FLAG" 2>/dev/null)" = enabled ]; then
+  privs="$(dscl . -read "/Users/$me" naprivs 2>/dev/null | awk '{print $NF}')"
+  all="$(defaults read /Library/Preferences/com.apple.RemoteManagement ARD_AllLocalUsers 2>/dev/null || true)"
+  # naprivs is a signed 32-bit mask whose top bit means "access on"; revoking access
+  # clears only that bit and leaves the rest (0x400000FF), so test the sign, not != 0.
+  if [ "$all" = 1 ] || { [ -n "$privs" ] && [ "$privs" -lt 0 ] 2>/dev/null; }; then
+    info "Remote Management already lets $me connect"
+  elif sudo "$KICKSTART" -configure -allowAccessFor -specifiedUsers >/dev/null \
+       && sudo "$KICKSTART" -configure -access -on -users "$me" -privs -all >/dev/null \
+       && sudo "$KICKSTART" -restart -agent >/dev/null; then
+    info "Remote Management now lets $me connect (it granted nobody)"
+  else
+    info "could not grant $me Remote Management access: Sharing -> Remote Management -> Options"
+  fi
+fi
+
 say "1/6  Xcode command line tools"
 if xcode-select -p >/dev/null 2>&1; then
   info "already installed"
 else
-  info "requesting install — accept the GUI prompt, then re-run this script"
-  xcode-select --install || true
-  die "waiting on the Xcode CLI tools install"
+  # Headless first (claude-fwg14): `xcode-select --install` only raises an on-screen
+  # dialog, so a run driven over SSH stopped here on every fresh Mac until someone
+  # clicked it and re-ran. This marker file makes Software Update list the tools as
+  # an installable item, which `softwareupdate -i` then installs with no prompt.
+  clt_marker=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+  touch "$clt_marker"
+  clt_label="$(deadline 300 softwareupdate -l 2>/dev/null \
+    | sed -n 's/^[[:space:]]*\* Label: \(Command Line Tools.*\)$/\1/p' | sort -V | tail -1)"
+  if [ -n "$clt_label" ]; then
+    info "installing $clt_label from Software Update (no on-screen prompt)"
+    deadline 3000 sudo softwareupdate -i "$clt_label" || info "softwareupdate did not finish the install"
+  else
+    info "Software Update lists no Command Line Tools item"
+  fi
+  rm -f "$clt_marker"
+  if xcode-select -p >/dev/null 2>&1; then
+    info "installed"
+  else
+    info "requesting install — accept the on-screen prompt, then re-run this script"
+    xcode-select --install || true
+    die "waiting on the Xcode CLI tools install"
+  fi
 fi
 
 say "2/6  Homebrew"
