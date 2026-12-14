@@ -169,8 +169,15 @@ else
   # sudo timestamp, so that returns non-zero and the installer aborts with
   # "Need sudo access on macOS" before it downloads anything. Prime the timestamp
   # here — this is the one password prompt the bootstrap needs.
-  info "Homebrew needs administrator rights; macOS will ask for your password"
-  sudo -v || die "sudo is required to install Homebrew"
+  #
+  # Try `sudo -n -l mkdir` first, the installer's own test: a NOPASSWD grant
+  # passes it with no prompt. `sudo -v` cannot stand in for it — sudo's default
+  # verifypw=all makes -v ask for a password unless EVERY rule for the user is
+  # NOPASSWD, and macOS's own `%admin ALL=(ALL) ALL` never is.
+  if ! sudo -n -l mkdir >/dev/null 2>&1; then
+    info "Homebrew needs administrator rights; macOS will ask for your password"
+    sudo -v || die "sudo is required to install Homebrew"
+  fi
   NONINTERACTIVE=1 /bin/bash -c \
     "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 fi
