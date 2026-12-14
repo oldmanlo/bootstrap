@@ -29,6 +29,24 @@ CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
 MACHINE="${MACHINE:-}"
 OP_AGENT_SOCK="$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 
+# Driven from another Mac (claude-fwg14): that Mac's signed-in 1Password does both
+# 1Password jobs, so this Mac's copy is installed but never needs a sign-in here.
+#   GitHub  - run over `ssh -A`; a forwarded agent is used instead of this Mac's.
+#   age key - BOOTSTRAP_AGE_KEY_STDIN=1 reads it from stdin, e.g.
+#               env-secrets key-send | ssh -A <mac> 'BOOTSTRAP_AGE_KEY_STDIN=1 bash ~/mac.sh'
+#             Read FIRST, before anything here can consume stdin (ssh does), kept in
+#             an unexported variable, and handed only to the one decrypt command.
+# BOOTSTRAP_AGENT=local forces this Mac's own 1Password agent even when one is forwarded.
+_age_key=""
+if [ "${BOOTSTRAP_AGE_KEY_STDIN:-}" = 1 ]; then
+  IFS= read -r _age_key || true
+  case "$_age_key" in
+    AGE-SECRET-KEY-1*) ;;
+    *) printf 'error: BOOTSTRAP_AGE_KEY_STDIN=1 but stdin held no age key\n' >&2; exit 1 ;;
+  esac
+  exec </dev/null
+fi
+
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
 die()  { printf '\n\033[31merror: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -121,12 +139,20 @@ for c in 1password 1password-cli; do
   fi
 done
 
-say "4/6  1Password SSH agent"
+say "4/6  SSH agent for GitHub"
+FORWARDED=0
+if [ "${BOOTSTRAP_AGENT:-auto}" != local ] && [ -n "${SSH_CONNECTION:-}" ] \
+   && [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ] && [ "$SSH_AUTH_SOCK" != "$OP_AGENT_SOCK" ]; then
+  FORWARDED=1
+  info "using the agent forwarded from the Mac you connected from; 1Password here is not needed yet"
+fi
 # Two interactive moments are unavoidable by nature: signing in to 1Password and
 # turning on its SSH agent. Neither can be done without a human, so the script
 # opens 1Password, says what to click, and waits (claude-smhhb: Ron chose
 # "1Password agent + wait"; no private key is ever written to disk).
-if [ -S "$OP_AGENT_SOCK" ]; then
+if [ "$FORWARDED" = 1 ]; then
+  :
+elif [ -S "$OP_AGENT_SOCK" ]; then
   info "agent socket is live"
 else
   open -a 1Password 2>/dev/null || true
@@ -144,8 +170,10 @@ fi
 # Enabling the agent creates its socket; it does NOT point ssh at it. On a bare
 # Mac there is no ~/.ssh/config yet either. Without this, git uses the default
 # (empty) macOS agent and the clone dies with "Permission denied (publickey)".
-export SSH_AUTH_SOCK="$OP_AGENT_SOCK"
-info "SSH_AUTH_SOCK -> 1Password agent"
+if [ "$FORWARDED" = 0 ]; then
+  export SSH_AUTH_SOCK="$OP_AGENT_SOCK"
+  info "SSH_AUTH_SOCK -> 1Password agent"
+fi
 SSH_DIR="$HOME/.ssh"
 mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
 # Make it permanent with 1Password's documented ssh config line. It is added only
@@ -154,6 +182,11 @@ mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
 if ! grep -qi '^[[:space:]]*IdentityAgent' "$SSH_DIR/config" 2>/dev/null; then
   tmp="$SSH_DIR/config.bootstrap.$$"
   {
+    # The forwarded-agent rule scripts/env/dotfiles.sh installs later: inside an SSH
+    # login that carries an agent, use it. Without it the IdentityAgent below outranks
+    # a forwarded agent, and a driven run's clone would ask a 1Password nobody signed in to.
+    # shellcheck disable=SC2016  # expanded by the shell ssh runs
+    printf '%s\n  IdentityAgent SSH_AUTH_SOCK\n' 'Match host * exec "[ -S ${SSH_AUTH_SOCK:-/nonexistent} ] && [ x${SSH_CONNECTION:+yes} = xyes ]"'
     printf 'Host *\n  IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"\n\n'
     [ -f "$SSH_DIR/config" ] && cat "$SSH_DIR/config"
   } > "$tmp"
@@ -182,11 +215,16 @@ github_ok() {
   out="$(deadline "$GITHUB_HOLD_SECS" ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 || true)"
   case "$out" in *"successfully authenticated"*) return 0 ;; *) return 1 ;; esac
 }
-info "testing GitHub through the 1Password agent. If a 1Password prompt appears on"
-info "this Mac, approve it (allow it for all applications); each one stays up ${GITHUB_HOLD_SECS}s."
-wait_until "GitHub to accept the 1Password key" github_ok \
-  || die "GitHub still refuses the key from the 1Password agent"
-info "GitHub accepts the 1Password key"
+if [ "$FORWARDED" = 1 ]; then
+  info "testing GitHub through the forwarded agent. A 1Password prompt, if any, appears on"
+  info "the Mac you connected from; each one stays up ${GITHUB_HOLD_SECS}s."
+else
+  info "testing GitHub through the 1Password agent. If a 1Password prompt appears on"
+  info "this Mac, approve it (allow it for all applications); each one stays up ${GITHUB_HOLD_SECS}s."
+fi
+wait_until "GitHub to accept the key" github_ok \
+  || die "GitHub still refuses the key (BOOTSTRAP_AGENT=local uses this Mac's own 1Password)"
+info "GitHub accepts the key"
 
 say "5/6  Clone the harness"
 if [ -d "$CLAUDE_DIR/.git" ]; then
@@ -211,6 +249,19 @@ elif [ -e "$CLAUDE_DIR" ]; then
 else
   deadline 600 git clone "$REPO_SSH" "$CLAUDE_DIR" || die "git clone did not finish"
 fi
+
+# A driven run brought the age key: decrypt the bootstrap secrets now, so init finds
+# them in place and never asks this Mac's 1Password for the key.
+if [ -n "$_age_key" ]; then
+  if [ -f "$CLAUDE_DIR/dotfiles/.env.secrets" ]; then
+    info "bootstrap secrets already decrypted"
+  else
+    for f in sops age jq; do command -v "$f" >/dev/null 2>&1 || brew install "$f"; done
+    SOPS_AGE_KEY="$_age_key" "$CLAUDE_DIR/skills/sync-env-secrets/bin/env-secrets" decrypt \
+      || die "could not decrypt the bootstrap secrets with the key from stdin"
+  fi
+fi
+_age_key=""
 
 say "6/6  Name this Mac and hand off"
 if [ -n "$MACHINE" ]; then
