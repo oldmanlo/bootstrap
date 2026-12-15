@@ -359,4 +359,18 @@ fi
 # and then `claude-setup init`. Handing off to claude-setup alone skipped the
 # env half entirely, so a fresh Mac never got its Brewfile (claude-9k42z).
 info "handing off to init (env, then claude-setup)"
-exec "$CLAUDE_DIR/init" --yes
+init_rc=0; "$CLAUDE_DIR/init" --yes || init_rc=$?
+
+# One pass, at the end, for what only a person at this Mac can do: system
+# extensions, the default browser, and the Tailscale, Google Drive and Chrome
+# sign-ins. Apple lets only MDM pre-approve them (claude-42cma). The steps that
+# needed a sign-in failed the first time, so init runs once more after it.
+say "Approvals"
+appr_rc=0; bash "$CLAUDE_DIR/scripts/env/approvals.sh" run || appr_rc=$?
+# 10/11 = something got done (11: some still pending), so a sign-in-dependent
+# step that failed the first time can now succeed.
+if [ "$init_rc" -ne 0 ] && { [ "$appr_rc" -eq 10 ] || [ "$appr_rc" -eq 11 ]; }; then
+  info "running init again now that the sign-ins are done"
+  init_rc=0; "$CLAUDE_DIR/init" --yes || init_rc=$?
+fi
+exit "$init_rc"
