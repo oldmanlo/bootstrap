@@ -87,6 +87,21 @@ wait_until() {
 # once the SSH session that started the run went quiet.
 caffeinate -dimsu -w $$ >/dev/null 2>&1 &
 
+say "Protected folders are readable from this SSH session"
+# Driven over SSH, the run reads Google Drive's Mac Setup folder, the App Store
+# account and Chrome's profile, and macOS refuses all three to a remote login
+# ("Operation not permitted") unless Remote Login's full-disk-access option is on.
+# Dimsum run 25 (2026-12-15) ended with 5 failures from exactly this. Only the
+# System Settings switch grants it, so stop here, before anything is installed.
+# TCC.db is readable only with full disk access, on every Mac.
+if [ -n "${SSH_CONNECTION:-}" ]; then
+  if head -c1 "/Library/Application Support/com.apple.TCC/TCC.db" >/dev/null 2>&1; then
+    info "this SSH session has full disk access"
+  else
+    die "this SSH session cannot read protected folders. On this Mac: System Settings -> General -> Sharing -> (i) beside Remote Login -> turn on 'Allow full disk access for remote users', then run this again"
+  fi
+fi
+
 say "Screen Sharing for the approvals on this Mac's screen"
 # Steps below can stop on a prompt only this Mac's screen shows (1Password, macOS
 # permission dialogs). Making Screen Sharing work FIRST lets that prompt be answered
